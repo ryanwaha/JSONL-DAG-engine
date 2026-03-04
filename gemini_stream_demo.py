@@ -15,8 +15,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Minimal Gemini streaming demo")
     parser.add_argument(
         "--model",
-        default="gemini-2.0-flash",
-        help="Gemini model name (default: gemini-2.0-flash)",
+        default="gemini-2.5-flash-lite",
+        help="Gemini model name (default: gemini-2.5-flash-lite)",
     )
     parser.add_argument(
         "--prompt",

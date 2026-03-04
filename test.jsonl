@@ -1,0 +1,7 @@
+{"type":"meta","graph_id":"thread_poc_multi_parent","created_at":"2026-03-03T00:00:00Z","schema_version":2}
+{"type":"checkpoint","active_node":6,"updated_at":"2026-03-03T00:20:00Z"}
+{"type":"node","parents":[],"q":"What is a DAG?","a":"A directed acyclic graph.","status":"complete"}
+{"type":"node","parents":[3],"q":"How is DAG different from a tree?","a":"A DAG allows shared descendants.","status":"complete"}
+{"type":"node","parents":[3],"q":"Where is DAG useful?","a":"Build systems, pipelines, and versioning.","status":"complete"}
+{"type":"node","parents":[4,5],"q":"Give an example with merged context.","a":null,"status":"pending","tags":["multi-parent"]}
+{"type":"tombstone"}
