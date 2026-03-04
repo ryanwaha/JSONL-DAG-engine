@@ -1,0 +1,17 @@
+
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# IDE and editor settings
+.vscode/
+
+# Logs
+*.log
+
+jsonls/
+raw_json/
+
+
