@@ -13,7 +13,7 @@
 - [x] Line-as-ID → ULID（`python-ulid`，26 字元，前 8 字元前綴供 CLI 使用）
 - [x] `checkpoint` type 廢除 → 改為 `session` type（session 結束寫一次）
 - [x] `tombstone` 改用 ULID 引用（`target_id` 欄位）
-- [ ] 新增 `topology` record type（維護後寫入，純結構 index）
+- [x] 新增 `topology` record type（維護後寫入，純結構 index）
 - [x] 刪除 `prune_checkpoints` 功能
 - [x] 實作 Single ROOT 約束（禁止多 root、禁止刪 root）
 - [x] 刪除策略：branch/merge 節點刪除時加警告
@@ -36,10 +36,10 @@
 - [ ] 新操作覆蓋 redo cache（此時寫入 tombstone）
 
 ### 維護操作
-- [ ] 統一 `maintain()` pipeline
-- [ ] compact（清理 tombstone）
-- [ ] reorder（拓樸/時序重排）
-- [ ] rebuild_index + 自動寫入 topology record
+- [x] 統一 `maintain()` pipeline
+- [x] compact（清理 tombstone）
+- [x] reorder（拓樸/時序重排）
+- [x] rebuild_index + 自動寫入 topology record
 
 ### Logging 瘦身
 - [x] 移除現有 logging 系統（_setup_file_logger 等）

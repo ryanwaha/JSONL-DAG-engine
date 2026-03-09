@@ -11,6 +11,7 @@ from dag_engine import (
     delete_node,
     init_jsonl,
     load,
+    maintain,
     render_topology_svg,
     write_session,
 )
@@ -33,6 +34,7 @@ HELP_TEXT = """Commands:
   switch <id>                Switch active node (id is 8-char ULID prefix).
   ask <text...>              Ask model and append node.
   merge <ids> <text...>      Ask model with multiple parent nodes, ids like abc1,def2.
+  maintain                   Compact + reorder + rebuild index.
   exit                       Exit CLI and save session.
 
 Examples:
@@ -424,6 +426,23 @@ def _cmd_merge(state: CliState, args: list[str]) -> bool:
     return True
 
 
+def _cmd_maintain(state: CliState, _: list[str]) -> bool:
+    result = _ensure_graph(state)
+    if result is None:
+        return True
+    target, _ = result
+
+    try:
+        maintain(target)
+        state.graph = load(target)
+    except Exception as exc:
+        _print_error(str(exc))
+        return True
+
+    print("maintained: compact → reorder → rebuild_index → topology written")
+    return True
+
+
 def _cmd_exit(state: CliState, __: list[str]) -> bool:
     if state.graph is not None and state.current_path is not None:
         try:
@@ -450,6 +469,7 @@ def main() -> None:
         "switch": _cmd_switch,
         "ask": _cmd_ask,
         "merge": _cmd_merge,
+        "maintain": _cmd_maintain,
         "exit": _cmd_exit,
         "quit": _cmd_exit,
     }

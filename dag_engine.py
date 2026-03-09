@@ -52,6 +52,8 @@ class Graph:
     active_node: Optional[str]
     nodes: dict[str, Node] = field(default_factory=dict)
     children: dict[str, list[str]] = field(default_factory=dict)
+    session_id: str = field(default_factory=file_handler.generate_id)
+    started_at: str = field(default_factory=_utc_now)
 
     def _register_node(self, node: Node) -> None:
         """Add node to graph and update children index. Pure memory op."""
@@ -243,6 +245,121 @@ def _truncate(text: str, max_len: int = 28) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Maintenance helpers (used by maintain())
+# ---------------------------------------------------------------------------
+
+
+def _compact(lines: list[str], graph: Graph) -> tuple[list[str], Graph]:
+    """Remove tombstoned leaf nodes (no children) from lines and graph."""
+    leaf_tombstoned: set[str] = {
+        nid
+        for nid, node in graph.nodes.items()
+        if node.q.startswith("[deleted") and not graph.children.get(nid)
+    }
+    if not leaf_tombstoned:
+        return lines, graph
+
+    new_lines: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            record = json.loads(stripped)
+        except json.JSONDecodeError:
+            new_lines.append(stripped)
+            continue
+        rtype = record.get("type")
+        if rtype == "node" and record.get("id") in leaf_tombstoned:
+            continue
+        if rtype == "tombstone" and record.get("target_id") in leaf_tombstoned:
+            continue
+        new_lines.append(stripped)
+
+    for nid in leaf_tombstoned:
+        node = graph.nodes.pop(nid)
+        for parent in node.parents:
+            siblings = graph.children.get(parent, [])
+            siblings = [c for c in siblings if c != nid]
+            if siblings:
+                graph.children[parent] = siblings
+            else:
+                graph.children.pop(parent, None)
+        graph.children.pop(nid, None)
+
+    return new_lines, graph
+
+
+def _reorder(lines: list[str], graph: Graph) -> list[str]:
+    """Topologically sort node lines; keep meta first, sessions last."""
+    meta_lines: list[str] = []
+    node_lines: dict[str, str] = {}
+    tombstone_lines: list[str] = []
+    session_lines: list[str] = []
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            record = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        rtype = record.get("type")
+        if rtype == "meta":
+            meta_lines.append(stripped)
+        elif rtype == "node":
+            nid = record.get("id")
+            if nid:
+                node_lines[nid] = stripped
+        elif rtype == "tombstone":
+            tombstone_lines.append(stripped)
+        elif rtype == "session":
+            session_lines.append(stripped)
+        # topology lines are discarded — maintain() appends a fresh one
+
+    depths = _node_depths(graph)
+    sorted_ids = sorted(node_lines, key=lambda nid: (depths.get(nid, 0), nid))
+    sorted_node_lines = [node_lines[nid] for nid in sorted_ids]
+
+    return meta_lines + sorted_node_lines + tombstone_lines + session_lines
+
+
+def _build_line_index(lines: list[str]) -> dict[str, int]:
+    """Return {node_id: 1-based line number} for the given line list."""
+    index: dict[str, int] = {}
+    for lineno, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            record = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if record.get("type") == "node":
+            nid = record.get("id")
+            if nid:
+                index[nid] = lineno
+    return index
+
+
+def _build_topology_record(graph: Graph, line_index: dict[str, int]) -> dict:
+    edges = [
+        [parent, nid]
+        for nid, node in sorted(graph.nodes.items())
+        for parent in node.parents
+    ]
+    roots = [nid for nid, node in graph.nodes.items() if node.is_root]
+    return {
+        "type": "topology",
+        "edges": edges,
+        "line_index": line_index,
+        "roots": roots,
+        "updated_at": _utc_now(),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
@@ -291,7 +408,9 @@ def write_session(graph: Graph, path: Path) -> None:
         return
     record = {
         "type": "session",
+        "session_id": graph.session_id,
         "active_node": graph.active_node,
+        "started_at": graph.started_at,
         "ended_at": _utc_now(),
     }
     file_handler.append_raw(path, record)
@@ -328,6 +447,31 @@ def delete_node(graph: Graph, path: Path, target_id: str) -> dict:
     }
     file_handler.append_raw(path, tombstone)
     return {"target_id": target_id, "already_deleted": False, "is_branch": is_branch, "is_merge": is_merge}
+
+
+def maintain(path: Path, operations: list[str] | None = None) -> None:
+    """Apply maintenance operations and write a fresh topology record.
+
+    Default pipeline: compact → reorder → rebuild_index.
+    The file is fully rewritten at the end (not append-only).
+    """
+    ops = operations or ["compact", "reorder", "rebuild_index"]
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    meta, active_node, node_records, deleted_ids = file_handler.load_raw(path)
+    graph = _assemble_graph(meta, active_node, node_records, deleted_ids)
+
+    line_index: dict[str, int] = {}
+    for op in ops:
+        if op == "compact":
+            lines, graph = _compact(lines, graph)
+        elif op == "reorder":
+            lines = _reorder(lines, graph)
+        elif op == "rebuild_index":
+            line_index = _build_line_index(lines)
+
+    topology = _build_topology_record(graph, line_index)
+    lines.append(json.dumps(topology, ensure_ascii=False))
+    file_handler.rewrite(path, lines)
 
 
 def render_topology_svg(graph: Graph, path: Path, output_path: str | Path | None = None) -> Path:
@@ -447,6 +591,7 @@ __all__ = [
     "append_node",
     "delete_node",
     "write_session",
+    "maintain",
     "render_topology_svg",
     "init_jsonl",
     "generate_id",

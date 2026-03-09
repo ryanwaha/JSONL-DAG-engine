@@ -160,3 +160,8 @@ def load_raw(
 def append_raw(path: Path, record: dict) -> None:
     """Append a single JSON record to the JSONL file."""
     _append_json_line(path, record)
+
+
+def rewrite(path: Path, lines: list[str]) -> None:
+    """Overwrite the JSONL file with the given lines (maintenance use only)."""
+    Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
