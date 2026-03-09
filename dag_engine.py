@@ -265,6 +265,15 @@ def append_node(
     if missing:
         raise ValueError(f"Parent ID(s) not found: {missing}")
 
+    # Single ROOT constraint: only one parentless node allowed
+    if not parents:
+        existing_roots = [n for n in graph.nodes.values() if n.is_root]
+        if existing_roots:
+            raise ValueError(
+                f"Graph already has a root node ({existing_roots[0].id[:8]}). "
+                "A graph can only have one root."
+            )
+
     # Generate ULID + create Node
     node = Node(id=file_handler.generate_id(), q=q, a=a, sum=sum_text, parents=parents)
 
@@ -296,7 +305,16 @@ def delete_node(graph: Graph, path: Path, target_id: str) -> dict:
 
     # Check if already deleted
     if node.q.startswith("[deleted"):
-        return {"target_id": target_id, "already_deleted": True}
+        return {"target_id": target_id, "already_deleted": True, "is_root": False, "is_branch": False, "is_merge": False}
+
+    # Single ROOT constraint: root cannot be deleted
+    if node.is_root:
+        raise ValueError(
+            f"Cannot delete root node ({target_id[:8]}). Root is required for DAG integrity."
+        )
+
+    is_branch = len(graph.children.get(target_id, [])) > 1
+    is_merge = len(node.parents) > 1
 
     # Mutate memory (delegates to Graph method)
     graph._mark_deleted(target_id)
@@ -309,7 +327,7 @@ def delete_node(graph: Graph, path: Path, target_id: str) -> dict:
         "deleted_at": _utc_now(),
     }
     file_handler.append_raw(path, tombstone)
-    return {"target_id": target_id, "already_deleted": False}
+    return {"target_id": target_id, "already_deleted": False, "is_branch": is_branch, "is_merge": is_merge}
 
 
 def render_topology_svg(graph: Graph, path: Path, output_path: str | Path | None = None) -> Path:

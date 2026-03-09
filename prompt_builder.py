@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Protocol
 
 from dag_engine import Graph, Node
@@ -27,6 +28,7 @@ class PromptBuilder:
     include_summary: bool = False
     include_time_flow: bool = True
     time_flow_max_items: int = 24
+    prompt_dump_path: Path | None = field(default_factory=lambda: Path("prompt.md"))
     strategies: dict[str, ContextStrategy] = field(
         default_factory=lambda: {"main_path": MainPathStrategy()}
     )
@@ -34,21 +36,22 @@ class PromptBuilder:
     def register_strategy(self, name: str, strategy: ContextStrategy) -> None:
         self.strategies[name] = strategy
 
-    def _render_history(self, nodes: list[Node]) -> str:
+    def _render_conversation(self, nodes: list[Node]) -> str:
         if not nodes:
-            return "(empty)"
+            return "<conversation>\n(empty)\n</conversation>"
 
-        lines: list[str] = []
+        lines: list[str] = ["<conversation>"]
         for node in nodes:
-            parent_text = str([p[:8] for p in node.parents]) if node.parents else "root"
-            lines.append(f"[ID:{node.id[:8]}] parents={parent_text}")
+            parent_attr = "root" if not node.parents else ",".join(p[:8] for p in node.parents)
+            lines.append(f'<turn id="{node.id[:8]}" parents="{parent_attr}">')
             lines.append(f"Q: {node.q}")
             if node.a:
                 lines.append(f"A: {node.a}")
             if self.include_summary and node.sum:
                 lines.append(f"Summary: {node.sum}")
-            lines.append("")
-        return "\n".join(lines).strip()
+            lines.append("</turn>")
+        lines.append("</conversation>")
+        return "\n".join(lines)
 
     def _collect_time_flow_nodes(self, graph: Graph) -> list[Node]:
         if self.time_flow_max_items <= 0:
@@ -70,11 +73,12 @@ class PromptBuilder:
     def _render_time_flow(self, graph: Graph) -> str:
         nodes = self._collect_time_flow_nodes(graph)
         if not nodes:
-            return "(empty)"
+            return "<narrative>\n(empty)\n</narrative>"
 
-        lines: list[str] = []
+        lines: list[str] = ["<narrative>"]
         for node in nodes:
-            lines.append(f"[T:{node.id[:8]}] {node.sum}")
+            lines.append(f"[{node.id[:8]}] {node.sum}")
+        lines.append("</narrative>")
         return "\n".join(lines)
 
     def build(
@@ -101,33 +105,17 @@ class PromptBuilder:
         if not clean_query:
             raise ValueError("query cannot be empty")
 
-        history_block = self._render_history(nodes)
-        time_flow_block = (
-            self._render_time_flow(graph) if (self.include_time_flow and graph is not None) else None
-        )
+        sections = [self.system_instructions]
+        sections.append(self._render_conversation(nodes))
 
-        sections = [
-            "### System Instructions",
-            self.system_instructions,
-            "### Conversation History",
-            history_block,
-        ]
-        if time_flow_block is not None:
-            sections.extend(
-                [
-                    "### Meta Context (Time Flow)",
-                    (
-                        "The following summaries are ordered by append time "
-                        "(oldest to newest) to provide global conversation drift."
-                    ),
-                    time_flow_block,
-                ]
-            )
-        sections.extend(
-            [
-                "### User Query",
-                clean_query,
-            ]
-        )
+        if self.include_time_flow and graph is not None:
+            sections.append(self._render_time_flow(graph))
 
-        return "\n\n".join(sections)
+        sections.append(f"<user_query>\n{clean_query}\n</user_query>")
+
+        prompt = "\n\n".join(sections)
+
+        if self.prompt_dump_path is not None:
+            self.prompt_dump_path.write_text(prompt, encoding="utf-8")
+
+        return prompt

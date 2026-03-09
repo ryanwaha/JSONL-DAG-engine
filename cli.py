@@ -248,6 +248,16 @@ def _cmd_delete(state: CliState, args: list[str]) -> bool:
     if target_id is None:
         return True
 
+    # Warn before deletion for branch/merge nodes
+    node = graph.nodes[target_id]
+    child_count = len(graph.children.get(target_id, []))
+    if len(node.parents) > 1:
+        print(f"[warn] {target_id[:8]} is a merge node ({len(node.parents)} parents). Children will have a broken parent reference.")
+    if child_count > 1:
+        print(f"[warn] {target_id[:8]} is a branch node ({child_count} children). Subtrees will be orphaned.")
+    elif child_count == 1:
+        print(f"[warn] {target_id[:8]} has a child node. It will have a broken parent reference.")
+
     try:
         result = delete_node(graph, target, target_id)
     except Exception as exc:
