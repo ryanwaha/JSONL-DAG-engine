@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -c \"import file_handler; import dag_engine; import cli; print\\(''All imports OK''\\)\")",
+      "Bash(python -c \":*)"
+    ]
+  }
+}
