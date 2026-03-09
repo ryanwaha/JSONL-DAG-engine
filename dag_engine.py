@@ -22,11 +22,11 @@ def _utc_now() -> str:
 
 @dataclass
 class Node:
-    line: int
+    id: str
     q: str
     a: Optional[str]
     sum: Optional[str]
-    parents: list[int] = field(default_factory=list)
+    parents: list[str] = field(default_factory=list)
 
     @property
     def is_root(self) -> bool:
@@ -35,6 +35,7 @@ class Node:
     def to_record(self) -> dict:
         return {
             "type": "node",
+            "id": self.id,
             "parents": self.parents,
             "q": self.q,
             "a": self.a,
@@ -48,23 +49,36 @@ class Node:
 @dataclass
 class Graph:
     meta: dict
-    checkpoint: dict
-    nodes: dict[int, Node] = field(default_factory=dict)
-    children: dict[int, list[int]] = field(default_factory=dict)
+    active_node: Optional[str]
+    nodes: dict[str, Node] = field(default_factory=dict)
+    children: dict[str, list[str]] = field(default_factory=dict)
 
-    def flattened_ancestors(self, line: int, include_self: bool = False) -> list[Node]:
-        if line not in self.nodes:
+    def _register_node(self, node: Node) -> None:
+        """Add node to graph and update children index. Pure memory op."""
+        self.nodes[node.id] = node
+        for parent in node.parents:
+            self.children.setdefault(parent, []).append(node.id)
+
+    def _mark_deleted(self, node_id: str) -> None:
+        """Replace node with placeholder in-memory. Pure memory op."""
+        node = self.nodes[node_id]
+        node.q = f"[deleted {node_id[:8]}]"
+        node.a = None
+        node.sum = "placeholder for deleted node"
+
+    def flattened_ancestors(self, node_id: str, include_self: bool = False) -> list[Node]:
+        if node_id not in self.nodes:
             return []
 
-        visited: set[int] = set()
-        visiting: set[int] = set()
+        visited: set[str] = set()
+        visiting: set[str] = set()
         topo_order: list[Node] = []
 
-        def dfs(current: int) -> None:
+        def dfs(current: str) -> None:
             if current in visited:
                 return
             if current in visiting:
-                raise ValueError(f"Cycle detected involving line {current}")
+                raise ValueError(f"Cycle detected involving {current}")
 
             node = self.nodes.get(current)
             if node is None:
@@ -77,7 +91,7 @@ class Graph:
             visited.add(current)
             topo_order.append(node)
 
-        target = self.nodes.get(line)
+        target = self.nodes.get(node_id)
         if target is None:
             return []
 
@@ -89,15 +103,15 @@ class Graph:
 
         return topo_order
 
-    def paths_to_root(self, line: int) -> list[list[Node]]:
-        if line not in self.nodes:
+    def paths_to_root(self, node_id: str) -> list[list[Node]]:
+        if node_id not in self.nodes:
             return []
 
         paths: list[list[Node]] = []
 
-        def dfs(current: int, stack: list[Node], seen: set[int]) -> None:
+        def dfs(current: str, stack: list[Node], seen: set[str]) -> None:
             if current in seen:
-                raise ValueError(f"Cycle detected at line {current}")
+                raise ValueError(f"Cycle detected at {current}")
 
             node = self.nodes.get(current)
             if node is None:
@@ -119,23 +133,22 @@ class Graph:
             if not expanded:
                 paths.append(list(reversed(next_stack)))
 
-        dfs(line, [], set())
+        dfs(node_id, [], set())
         return paths
 
-    def path_to_root(self, line: int) -> list[Node]:
-        paths = self.paths_to_root(line)
+    def path_to_root(self, node_id: str) -> list[Node]:
+        paths = self.paths_to_root(node_id)
         return paths[0] if paths else []
 
     def active_paths(self) -> list[list[Node]]:
-        active_line = self.checkpoint.get("active_node")
-        if active_line is None:
+        if self.active_node is None:
             return []
-        return self.paths_to_root(active_line)
+        return self.paths_to_root(self.active_node)
 
-    def subtree(self, line: int) -> list[Node]:
+    def subtree(self, node_id: str) -> list[Node]:
         result: list[Node] = []
-        queue: deque[int] = deque([line])
-        visited: set[int] = set()
+        queue: deque[str] = deque([node_id])
+        visited: set[str] = set()
 
         while queue:
             current = queue.popleft()
@@ -162,63 +175,63 @@ class Graph:
 
 def _assemble_graph(
     meta: dict,
-    checkpoint: dict,
-    node_records: dict[int, dict],
-    deleted_lines: set[int],
+    active_node: Optional[str],
+    node_records: dict[str, dict],
+    deleted_ids: set[str],
 ) -> Graph:
     """Build a Graph from raw parsed data returned by file_handler.load_raw()."""
-    graph = Graph(meta=meta, checkpoint=checkpoint)
+    graph = Graph(meta=meta, active_node=active_node)
 
-    for lineno in sorted(node_records):
-        record = node_records[lineno]
-        if lineno in deleted_lines:
+    for node_id in sorted(node_records):
+        record = node_records[node_id]
+        if node_id in deleted_ids:
             node = Node(
-                line=lineno,
-                q=f"[deleted node #{lineno}]",
+                id=node_id,
+                q=f"[deleted {node_id[:8]}]",
                 a=None,
                 sum="placeholder for deleted node",
                 parents=record["parents"],
             )
         else:
             node = Node(
-                line=lineno,
+                id=node_id,
                 q=record["q"],
                 a=record["a"],
                 sum=record["sum"],
                 parents=record["parents"],
             )
-        graph.nodes[lineno] = node
+        graph.nodes[node_id] = node
 
-    for line, node in graph.nodes.items():
+    for node_id, node in graph.nodes.items():
         for parent in node.parents:
-            graph.children.setdefault(parent, []).append(line)
+            graph.children.setdefault(parent, []).append(node_id)
 
     return graph
 
 
-def _node_depths(graph: Graph) -> dict[int, int]:
-    depths: dict[int, int] = {}
-    visiting: set[int] = set()
+def _node_depths(graph: Graph) -> dict[str, int]:
+    depths: dict[str, int] = {}
+    visiting: set[str] = set()
 
-    def dfs(line: int) -> int:
-        if line in depths:
-            return depths[line]
-        if line in visiting:
-            raise ValueError(f"Cycle detected involving line {line}")
+    def dfs(node_id: str) -> int:
+        if node_id in depths:
+            return depths[node_id]
+        if node_id in visiting:
+            raise ValueError(f"Cycle detected involving {node_id}")
 
-        node = graph.nodes.get(line)
+        node = graph.nodes.get(node_id)
         if node is None:
             return 0
 
-        visiting.add(line)
+        visiting.add(node_id)
         parent_depths = [dfs(parent) for parent in node.parents if parent in graph.nodes]
-        visiting.remove(line)
+        visiting.remove(node_id)
         depth = (max(parent_depths) + 1) if parent_depths else 0
-        depths[line] = depth
+        depths[node_id] = depth
         return depth
 
-    for line in sorted(graph.nodes):
-        dfs(line)
+    for node_id in sorted(graph.nodes):
+        dfs(node_id)
     return depths
 
 
@@ -234,105 +247,73 @@ def _truncate(text: str, max_len: int = 28) -> str:
 # ---------------------------------------------------------------------------
 
 
-def load(path: str | Path) -> tuple[Graph, list[str]]:
-    meta, checkpoint, node_records, deleted_lines, raw_lines = file_handler.load_raw(path)
-    graph = _assemble_graph(meta, checkpoint, node_records, deleted_lines)
-    return graph, raw_lines
+def load(path: str | Path) -> Graph:
+    meta, active_node, node_records, deleted_ids = file_handler.load_raw(path)
+    return _assemble_graph(meta, active_node, node_records, deleted_ids)
 
 
 def append_node(
-    path: str | Path,
+    graph: Graph,
+    path: Path,
     q: str,
     a: str | None,
     sum_text: str,
-    parents: list[int],
+    parents: list[str],
 ) -> Node:
-    if any((not isinstance(p, int)) or isinstance(p, bool) for p in parents):
-        raise ValueError("parents must be list[int]")
-
-    target = Path(path)
-    graph, lines = load(target)
-    line_no = file_handler.next_line_no(lines)
-    parent_list = list(dict.fromkeys(parents))
-
-    if line_no in parent_list:
-        raise ValueError(f"Line {line_no}: node cannot be its own parent")
-
-    missing = [p for p in parent_list if p not in graph.nodes]
+    # Validate parents
+    missing = [p for p in parents if p not in graph.nodes]
     if missing:
-        raise ValueError(f"Parent line(s) not found: {missing}")
+        raise ValueError(f"Parent ID(s) not found: {missing}")
 
-    node = Node(line=line_no, q=q, a=a, sum=sum_text, parents=parent_list)
-    file_handler.append_raw(target, node.to_record())
+    # Generate ULID + create Node
+    node = Node(id=file_handler.generate_id(), q=q, a=a, sum=sum_text, parents=parents)
+
+    # Mutate memory (delegates to Graph method)
+    graph._register_node(node)
+
+    # Append to file
+    file_handler.append_raw(path, node.to_record())
     return node
 
 
-def append_checkpoint(path: str | Path, active_node: int | None) -> dict:
-    target = Path(path)
-    graph, _ = load(target)
-
-    if active_node is not None:
-        if (not isinstance(active_node, int)) or isinstance(active_node, bool):
-            raise ValueError("active_node must be int or None")
-        if active_node not in graph.nodes:
-            raise ValueError(f"active_node {active_node} does not exist")
-
-    checkpoint = {
-        "type": "checkpoint",
-        "active_node": active_node,
-        "updated_at": _utc_now(),
+def write_session(graph: Graph, path: Path) -> None:
+    """Append session record on exit (active_node persistence)."""
+    if graph.active_node is None:
+        return
+    record = {
+        "type": "session",
+        "active_node": graph.active_node,
+        "ended_at": _utc_now(),
     }
-    file_handler.append_raw(target, checkpoint)
-    return checkpoint
+    file_handler.append_raw(path, record)
 
 
-def delete_node(path: str | Path, target_line: int) -> dict:
-    if (not isinstance(target_line, int)) or isinstance(target_line, bool) or target_line <= 0:
-        raise ValueError("target_line must be a positive integer")
+def delete_node(graph: Graph, path: Path, target_id: str) -> dict:
+    if target_id not in graph.nodes:
+        raise ValueError(f"Node {target_id} not found")
 
-    target = Path(path)
-    graph, lines = load(target)
-    if target_line not in graph.nodes:
-        raise ValueError(f"line {target_line} does not exist")
+    node = graph.nodes[target_id]
 
-    for idx, raw in enumerate(lines, start=1):
-        stripped = raw.strip()
-        if not stripped:
-            continue
-        try:
-            record = json.loads(stripped)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(record, dict):
-            continue
-        if record.get("type") != "tombstone":
-            continue
-        if record.get("target_line") == target_line:
-            return {
-                "deleted_line": target_line,
-                "placeholder_line": target_line,
-                "already_deleted": True,
-            }
+    # Check if already deleted
+    if node.q.startswith("[deleted"):
+        return {"target_id": target_id, "already_deleted": True}
 
+    # Mutate memory (delegates to Graph method)
+    graph._mark_deleted(target_id)
+
+    # Append tombstone to file
     tombstone = {
         "type": "tombstone",
-        "target_line": target_line,
+        "target_id": target_id,
         "reason": "node_deleted",
-        "placeholder": True,
         "deleted_at": _utc_now(),
     }
-    file_handler.append_raw(target, tombstone)
-    return {
-        "deleted_line": target_line,
-        "placeholder_line": target_line,
-        "already_deleted": False,
-    }
+    file_handler.append_raw(path, tombstone)
+    return {"target_id": target_id, "already_deleted": False}
 
 
-def render_topology_svg(path: str | Path, output_path: str | Path | None = None) -> Path:
-    graph, _ = load(path)
-    target = Path(path)
-    out = Path(output_path) if output_path is not None else target.with_name(f"{target.stem}_graph.svg")
+def render_topology_svg(graph: Graph, path: Path, output_path: str | Path | None = None) -> Path:
+    out = Path(output_path) if output_path is not None else path.with_name(f"{path.stem}_graph.svg")
 
     if not graph.nodes:
         empty_svg = (
@@ -345,14 +326,14 @@ def render_topology_svg(path: str | Path, output_path: str | Path | None = None)
         return out
 
     depths = _node_depths(graph)
-    groups: dict[int, list[int]] = {}
-    for line, depth in depths.items():
-        groups.setdefault(depth, []).append(line)
-    for lines in groups.values():
-        lines.sort()
+    groups: dict[int, list[str]] = {}
+    for node_id, depth in depths.items():
+        groups.setdefault(depth, []).append(node_id)
+    for node_ids in groups.values():
+        node_ids.sort()
 
     max_depth = max(groups)
-    max_rows = max(len(lines) for lines in groups.values())
+    max_rows = max(len(node_ids) for node_ids in groups.values())
 
     margin_x = 40
     margin_y = 40
@@ -364,23 +345,22 @@ def render_topology_svg(path: str | Path, output_path: str | Path | None = None)
     width = margin_x * 2 + max_depth * x_gap + node_w
     height = margin_y * 2 + (max_rows - 1) * y_gap + node_h
 
-    positions: dict[int, tuple[int, int]] = {}
+    positions: dict[str, tuple[int, int]] = {}
     for depth in range(max_depth + 1):
-        lines = groups.get(depth, [])
-        for row_idx, line in enumerate(lines):
+        node_ids = groups.get(depth, [])
+        for row_idx, node_id in enumerate(node_ids):
             x = margin_x + depth * x_gap
             y = margin_y + row_idx * y_gap
-            positions[line] = (x, y)
+            positions[node_id] = (x, y)
 
-    active_node = graph.checkpoint.get("active_node")
     edge_paths: list[str] = []
-    for child_line, node in sorted(graph.nodes.items()):
-        child_pos = positions.get(child_line)
+    for child_id, node in sorted(graph.nodes.items()):
+        child_pos = positions.get(child_id)
         if child_pos is None:
             continue
         child_x, child_y = child_pos
-        for parent_line in node.parents:
-            parent_pos = positions.get(parent_line)
+        for parent_id in node.parents:
+            parent_pos = positions.get(parent_id)
             if parent_pos is None:
                 continue
             parent_x, parent_y = parent_pos
@@ -397,10 +377,10 @@ def render_topology_svg(path: str | Path, output_path: str | Path | None = None)
             )
 
     node_boxes: list[str] = []
-    for line in sorted(graph.nodes):
-        node = graph.nodes[line]
-        x, y = positions[line]
-        is_active = line == active_node
+    for node_id in sorted(graph.nodes):
+        node = graph.nodes[node_id]
+        x, y = positions[node_id]
+        is_active = node_id == graph.active_node
         fill = "#dbeafe" if is_active else "#f1f5f9"
         stroke = "#1d4ed8" if is_active else "#475569"
         title = escape(node.q)
@@ -412,7 +392,7 @@ def render_topology_svg(path: str | Path, output_path: str | Path | None = None)
             )
         )
         node_boxes.append(
-            f"<text x='{x + 12}' y='{y + 23}' font-size='14' fill='#0f172a'>#{line}</text>"
+            f"<text x='{x + 12}' y='{y + 23}' font-size='14' fill='#0f172a'>{node_id[:8]}</text>"
         )
         node_boxes.append(
             f"<text x='{x + 12}' y='{y + 42}' font-size='12' fill='#334155'>{label}</text>"
@@ -440,21 +420,16 @@ def render_topology_svg(path: str | Path, output_path: str | Path | None = None)
 
 
 # Re-export from file_handler so callers only need to import dag_engine
-from file_handler import (  # noqa: E402
-    init_jsonl,
-    next_line_no,
-    prune_redundant_checkpoints,
-)
+from file_handler import init_jsonl, generate_id  # noqa: E402
 
 __all__ = [
     "Node",
     "Graph",
     "load",
     "append_node",
-    "append_checkpoint",
     "delete_node",
+    "write_session",
     "render_topology_svg",
     "init_jsonl",
-    "next_line_no",
-    "prune_redundant_checkpoints",
+    "generate_id",
 ]

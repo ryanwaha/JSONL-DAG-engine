@@ -7,12 +7,12 @@ from dag_engine import Graph, Node
 
 
 class ContextStrategy(Protocol):
-    def collect(self, graph: Graph, active_node: int | None) -> list[Node]:
+    def collect(self, graph: Graph, active_node: str | None) -> list[Node]:
         ...
 
 
 class MainPathStrategy:
-    def collect(self, graph: Graph, active_node: int | None) -> list[Node]:
+    def collect(self, graph: Graph, active_node: str | None) -> list[Node]:
         if active_node is None:
             return []
         return graph.path_to_root(active_node)
@@ -40,8 +40,8 @@ class PromptBuilder:
 
         lines: list[str] = []
         for node in nodes:
-            parent_text = str(node.parents) if node.parents else "root"
-            lines.append(f"[ID:{node.line}] parents={parent_text}")
+            parent_text = str([p[:8] for p in node.parents]) if node.parents else "root"
+            lines.append(f"[ID:{node.id[:8]}] parents={parent_text}")
             lines.append(f"Q: {node.q}")
             if node.a:
                 lines.append(f"A: {node.a}")
@@ -54,12 +54,12 @@ class PromptBuilder:
         if self.time_flow_max_items <= 0:
             return []
 
-        ordered = [graph.nodes[line] for line in sorted(graph.nodes)]
+        ordered = [graph.nodes[node_id] for node_id in sorted(graph.nodes)]
         filtered: list[Node] = []
         for node in ordered:
             if not node.sum:
                 continue
-            if node.q.startswith("[deleted node #"):
+            if node.q.startswith("[deleted"):
                 continue
             filtered.append(node)
 
@@ -74,14 +74,14 @@ class PromptBuilder:
 
         lines: list[str] = []
         for node in nodes:
-            lines.append(f"[T:{node.line}] {node.sum}")
+            lines.append(f"[T:{node.id[:8]}] {node.sum}")
         return "\n".join(lines)
 
     def build(
         self,
         query: str,
         graph: Graph,
-        active_node: int | None,
+        active_node: str | None,
         strategy: str = "main_path",
     ) -> str:
         clean_query = query.strip()

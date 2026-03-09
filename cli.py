@@ -7,13 +7,12 @@ from pathlib import Path
 from dag_engine import (
     Graph,
     Node,
-    append_checkpoint,
     append_node,
     delete_node,
     init_jsonl,
     load,
-    prune_redundant_checkpoints,
     render_topology_svg,
+    write_session,
 )
 from prompt_builder import PromptBuilder
 from agent import AgentError, generate
@@ -30,22 +29,20 @@ HELP_TEXT = """Commands:
   show                       Show current active main path.
   paths                      Show all paths from active node to roots.
   render [output.svg]        Render DAG topology to an SVG image.
-  prune-checkpoints          Remove redundant checkpoints (keep last one).
-  delete <line>              Soft-delete node and keep a placeholder node.
-  switch <line>              Switch active node to line and append checkpoint.
-  ask <text...>              Ask model and append node + checkpoint.
-  merge <ids> <text...>      Ask model with multiple parent nodes, ids like 8,11.
-  exit                       Exit CLI.
+  delete <id>                Soft-delete node and keep a placeholder node.
+  switch <id>                Switch active node (id is 8-char ULID prefix).
+  ask <text...>              Ask model and append node.
+  merge <ids> <text...>      Ask model with multiple parent nodes, ids like abc1,def2.
+  exit                       Exit CLI and save session.
 
 Examples:
   new demo
   open demo.jsonl
   ask Explain DAG in one paragraph
   render
-  prune-checkpoints
-  delete 12
-  merge 8,11 Combine these contexts
-  switch 12
+  delete 01ARZ3ND
+  merge 01ARZ3ND,01ARZ3NE Combine these contexts
+  switch 01ARZ3ND
 """
 
 
@@ -53,9 +50,7 @@ Examples:
 class CliState:
     current_path: Path | None = None
     prompt_builder: PromptBuilder = field(default_factory=PromptBuilder)
-    cached_graph: Graph | None = None
-    cached_lines: list[str] | None = None
-    file_signature: tuple[int, int] | None = None
+    graph: Graph | None = None
 
 
 def _normalize_name(name: str) -> str:
@@ -75,52 +70,26 @@ def _prompt(state: CliState) -> str:
     return f"jsonl({state.current_path.name})> "
 
 
-def _invalidate_cache(state: CliState) -> None:
-    state.cached_graph = None
-    state.cached_lines = None
-    state.file_signature = None
-
-
-def _file_signature(path: Path) -> tuple[int, int]:
-    stat = path.stat()
-    return stat.st_mtime_ns, stat.st_size
-
-
-def _reload_cache(state: CliState, target: Path) -> tuple[Graph, list[str]]:
-    graph, lines = load(target)
-    state.cached_graph = graph
-    state.cached_lines = lines
-    state.file_signature = _file_signature(target)
-    return graph, lines
-
-
-def _ensure_graph_cached(state: CliState) -> tuple[Path, Graph, list[str]] | None:
-    target = _ensure_open(state)
-    if target is None:
+def _ensure_graph(state: CliState) -> tuple[Path, Graph] | None:
+    if state.current_path is None:
+        _print_error("No file open. Use `new` or `open` first.")
         return None
-
-    try:
-        signature = _file_signature(target)
-    except FileNotFoundError:
-        _print_error(f"JSONL file does not exist: {target}")
+    if state.graph is None:
+        _print_error("Graph not loaded.")
         return None
-    except Exception as exc:
-        _print_error(str(exc))
-        return None
+    return state.current_path, state.graph
 
-    should_reload = (
-        state.cached_graph is None
-        or state.cached_lines is None
-        or state.file_signature != signature
-    )
-    if should_reload:
-        try:
-            _reload_cache(state, target)
-        except Exception as exc:
-            _print_error(str(exc))
-            return None
 
-    return target, state.cached_graph, state.cached_lines
+def _resolve_node_id(graph: Graph, prefix: str) -> str | None:
+    """Resolve a ULID prefix to a full node ID."""
+    matches = [nid for nid in graph.nodes if nid.startswith(prefix)]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) == 0:
+        _print_error(f"No node with prefix {prefix!r}")
+    else:
+        _print_error(f"Ambiguous prefix {prefix!r} matches {len(matches)} nodes")
+    return None
 
 
 def _print_error(message: str, _state=None) -> None:
@@ -159,6 +128,8 @@ def _cmd_new(state: CliState, args: list[str]) -> bool:
     target = _to_jsonl_path(args[0])
     try:
         init_jsonl(target)
+        state.current_path = target
+        state.graph = load(target)
     except FileExistsError:
         _print_error(f"File already exists: {target.name}")
         return True
@@ -166,13 +137,6 @@ def _cmd_new(state: CliState, args: list[str]) -> bool:
         _print_error(str(exc))
         return True
 
-    state.current_path = target
-    _invalidate_cache(state)
-    try:
-        _reload_cache(state, target)
-    except Exception as exc:
-        _print_error(str(exc))
-        return True
     print(f"Created and opened: {target.name}")
     return True
 
@@ -183,10 +147,9 @@ def _cmd_open(state: CliState, args: list[str]) -> bool:
         return True
 
     target = _to_jsonl_path(args[0])
-    state.current_path = target
-    _invalidate_cache(state)
     try:
-        _reload_cache(state, target)
+        state.current_path = target
+        state.graph = load(target)
     except Exception as exc:
         _print_error(str(exc))
         return True
@@ -195,46 +158,44 @@ def _cmd_open(state: CliState, args: list[str]) -> bool:
 
 
 def _cmd_status(state: CliState, _: list[str]) -> bool:
-    cached = _ensure_graph_cached(state)
-    if cached is None:
+    result = _ensure_graph(state)
+    if result is None:
         return True
-    target, graph, _ = cached
+    target, graph = result
 
     print(f"file: {target.name}")
     print(f"nodes: {len(graph.nodes)}")
-    print(f"active_node: {graph.checkpoint.get('active_node')}")
-    print(f"updated_at: {graph.checkpoint.get('updated_at')}")
+    print(f"active_node: {graph.active_node[:8] if graph.active_node else None}")
     return True
 
 
 def _cmd_show(state: CliState, _: list[str]) -> bool:
-    cached = _ensure_graph_cached(state)
-    if cached is None:
+    result = _ensure_graph(state)
+    if result is None:
         return True
-    _, graph, _ = cached
+    _, graph = result
 
-    active = graph.checkpoint.get("active_node")
-    if active is None:
+    if graph.active_node is None:
         print("(active node is null)")
         return True
 
-    nodes = graph.path_to_root(active)
+    nodes = graph.path_to_root(graph.active_node)
     if not nodes:
         print("(active path is empty)")
         return True
 
     for node in nodes:
-        print(f"[{node.line}] Q: {node.q}")
+        print(f"[{node.id[:8]}] Q: {node.q}")
         if node.a:
-            print(f"     A: {node.a}")
+            print(f"      A: {node.a}")
     return True
 
 
 def _cmd_paths(state: CliState, _: list[str]) -> bool:
-    cached = _ensure_graph_cached(state)
-    if cached is None:
+    result = _ensure_graph(state)
+    if result is None:
         return True
-    _, graph, _ = cached
+    _, graph = result
 
     paths = graph.active_paths()
     if not paths:
@@ -242,15 +203,16 @@ def _cmd_paths(state: CliState, _: list[str]) -> bool:
         return True
 
     for idx, path_nodes in enumerate(paths, start=1):
-        text = " -> ".join(str(node.line) for node in path_nodes)
+        text = " -> ".join(node.id[:8] for node in path_nodes)
         print(f"path {idx}: {text}")
     return True
 
 
 def _cmd_render(state: CliState, args: list[str]) -> bool:
-    target = _ensure_open(state)
-    if target is None:
+    result = _ensure_graph(state)
+    if result is None:
         return True
+    target, graph = result
 
     if len(args) > 1:
         _print_error("Usage: render [output.svg]")
@@ -263,7 +225,7 @@ def _cmd_render(state: CliState, args: list[str]) -> bool:
             output = output.with_suffix(".svg")
 
     try:
-        out = render_topology_svg(target, output)
+        out = render_topology_svg(graph, target, output)
     except Exception as exc:
         _print_error(str(exc))
         return True
@@ -272,101 +234,57 @@ def _cmd_render(state: CliState, args: list[str]) -> bool:
     return True
 
 
-def _cmd_prune_checkpoints(state: CliState, args: list[str]) -> bool:
-    cached = _ensure_graph_cached(state)
-    if cached is None:
-        return True
-    target, _, _ = cached
-
-    if args:
-        _print_error("Usage: prune-checkpoints")
-        return True
-
-    try:
-        result = prune_redundant_checkpoints(target)
-    except Exception as exc:
-        _print_error(str(exc))
-        return True
-    _invalidate_cache(state)
-    if _ensure_graph_cached(state) is None:
-        return True
-
-    print(f"removed_checkpoints: {result['removed']}")
-    print(f"kept_checkpoint_line: {result['kept_line']}")
-    return True
-
-
 def _cmd_delete(state: CliState, args: list[str]) -> bool:
-    cached = _ensure_graph_cached(state)
-    if cached is None:
+    result = _ensure_graph(state)
+    if result is None:
         return True
-    target, _, _ = cached
+    target, graph = result
 
     if len(args) != 1:
-        _print_error("Usage: delete <line>")
+        _print_error("Usage: delete <id>")
+        return True
+
+    target_id = _resolve_node_id(graph, args[0])
+    if target_id is None:
         return True
 
     try:
-        line = int(args[0])
-    except ValueError:
-        _print_error("line must be an integer")
-        return True
-
-    try:
-        result = delete_node(target, line)
+        result = delete_node(graph, target, target_id)
     except Exception as exc:
         _print_error(str(exc))
-        return True
-    _invalidate_cache(state)
-    if _ensure_graph_cached(state) is None:
         return True
 
     if result["already_deleted"]:
-        print(f"line {line} is already deleted (placeholder kept).")
+        print(f"{target_id[:8]} is already deleted (placeholder kept).")
     else:
-        print(f"deleted_line: {result['deleted_line']}")
-        print(f"placeholder_line: {result['placeholder_line']}")
+        print(f"deleted: {target_id[:8]}")
     return True
 
 
 def _cmd_switch(state: CliState, args: list[str]) -> bool:
-    cached = _ensure_graph_cached(state)
-    if cached is None:
+    result = _ensure_graph(state)
+    if result is None:
         return True
-    target, graph, _ = cached
+    _, graph = result
 
     if len(args) != 1:
-        _print_error("Usage: switch <line>")
+        _print_error("Usage: switch <id>")
         return True
 
-    try:
-        line = int(args[0])
-    except ValueError:
-        _print_error("line must be an integer")
+    target_id = _resolve_node_id(graph, args[0])
+    if target_id is None:
         return True
 
-    if line not in graph.nodes:
-        _print_error(f"line {line} does not exist")
-        return True
-
-    try:
-        append_checkpoint(target, line)
-    except Exception as exc:
-        _print_error(str(exc))
-        return True
-    _invalidate_cache(state)
-    if _ensure_graph_cached(state) is None:
-        return True
-
-    print(f"active_node switched to {line}")
+    graph.active_node = target_id
+    print(f"active_node switched to {target_id[:8]}")
     return True
 
 
 def _cmd_ask(state: CliState, args: list[str]) -> bool:
-    cached = _ensure_graph_cached(state)
-    if cached is None:
+    result = _ensure_graph(state)
+    if result is None:
         return True
-    target, graph, _ = cached
+    target, graph = result
 
     if not args:
         _print_error("Usage: ask <text...>")
@@ -377,13 +295,11 @@ def _cmd_ask(state: CliState, args: list[str]) -> bool:
         _print_error("query cannot be empty")
         return True
 
-    active = graph.checkpoint.get("active_node")
-
     try:
         prompt = state.prompt_builder.build(
             query=query,
             graph=graph,
-            active_node=active,
+            active_node=graph.active_node,
             strategy="main_path",
         )
         response = generate(prompt)
@@ -394,83 +310,77 @@ def _cmd_ask(state: CliState, args: list[str]) -> bool:
         _print_error(str(exc))
         return True
 
-    parents = [] if active is None else [active]
+    parents = [] if graph.active_node is None else [graph.active_node]
 
     try:
         node = append_node(
+            graph,
             target,
             q=query,
             a=response.message,
             sum_text=response.summary,
             parents=parents,
         )
-        append_checkpoint(target, node.line)
+        graph.active_node = node.id
     except Exception as exc:
         _print_error(str(exc))
         return True
-    _invalidate_cache(state)
-    if _ensure_graph_cached(state) is None:
-        return True
 
-    print(f"[{node.line}] {response.message}")
+    print(f"[{node.id[:8]}] {response.message}")
     print(f"summary: {response.summary}")
     return True
 
 
-def _parse_parent_ids(raw: str) -> list[int]:
+def _parse_parent_ids(raw: str, graph: Graph) -> list[str] | None:
+    """Parse comma-separated ULID prefixes and resolve them to full IDs."""
     chunks = [part.strip() for part in raw.split(",")]
     if not chunks or any(not part for part in chunks):
-        raise ValueError("ids must be comma-separated integers, e.g. 8,11")
+        _print_error("ids must be comma-separated prefixes, e.g. 01ARZ,01BBB")
+        return None
 
-    parent_ids: list[int] = []
+    parent_ids: list[str] = []
     for part in chunks:
-        try:
-            parent_ids.append(int(part))
-        except ValueError as exc:
-            raise ValueError(f"invalid parent id: {part}") from exc
+        node_id = _resolve_node_id(graph, part)
+        if node_id is None:
+            return None
+        parent_ids.append(node_id)
 
     deduped = list(dict.fromkeys(parent_ids))
     if len(deduped) < 2:
-        raise ValueError("merge requires at least two parent ids")
+        _print_error("merge requires at least two parent ids")
+        return None
     return deduped
 
 
-def _collect_merge_context(graph: Graph, parent_ids: list[int]) -> list[Node]:
+def _collect_merge_context(graph: Graph, parent_ids: list[str]) -> list[Node]:
     merged: list[Node] = []
-    seen: set[int] = set()
+    seen: set[str] = set()
     for parent_id in parent_ids:
         nodes = graph.flattened_ancestors(parent_id, include_self=True)
         for node in nodes:
-            if node.line not in seen:
+            if node.id not in seen:
                 merged.append(node)
-                seen.add(node.line)
+                seen.add(node.id)
     return merged
 
 
 def _cmd_merge(state: CliState, args: list[str]) -> bool:
-    cached = _ensure_graph_cached(state)
-    if cached is None:
+    result = _ensure_graph(state)
+    if result is None:
         return True
-    target, graph, _ = cached
+    target, graph = result
 
     if len(args) < 2:
-        _print_error("Usage: merge <line1,line2,...> <text...>")
+        _print_error("Usage: merge <id1,id2,...> <text...>")
         return True
 
-    try:
-        parent_ids = _parse_parent_ids(args[0])
-    except ValueError as exc:
-        _print_error(str(exc))
+    parent_ids = _parse_parent_ids(args[0], graph)
+    if parent_ids is None:
         return True
 
     query = " ".join(args[1:]).strip()
     if not query:
         _print_error("query cannot be empty")
-        return True
-
-    missing = [line for line in parent_ids if line not in graph.nodes]
-    if missing:
-        _print_error(f"parent line(s) not found: {missing}")
         return True
 
     try:
@@ -486,27 +396,30 @@ def _cmd_merge(state: CliState, args: list[str]) -> bool:
 
     try:
         node = append_node(
+            graph,
             target,
             q=query,
             a=response.message,
             sum_text=response.summary,
             parents=parent_ids,
         )
-        append_checkpoint(target, node.line)
+        graph.active_node = node.id
     except Exception as exc:
         _print_error(str(exc))
         return True
-    _invalidate_cache(state)
-    if _ensure_graph_cached(state) is None:
-        return True
 
-    print(f"[{node.line}] {response.message}")
+    print(f"[{node.id[:8]}] {response.message}")
     print(f"summary: {response.summary}")
-    print(f"merged_parents: {parent_ids}")
+    print(f"merged_parents: {[p[:8] for p in parent_ids]}")
     return True
 
 
 def _cmd_exit(state: CliState, __: list[str]) -> bool:
+    if state.graph is not None and state.current_path is not None:
+        try:
+            write_session(state.graph, state.current_path)
+        except Exception as exc:
+            _print_error(f"Warning: failed to write session: {exc}")
     return False
 
 
@@ -523,8 +436,6 @@ def main() -> None:
         "show": _cmd_show,
         "paths": _cmd_paths,
         "render": _cmd_render,
-        "prune-checkpoints": _cmd_prune_checkpoints,
-        "prune_cp": _cmd_prune_checkpoints,
         "delete": _cmd_delete,
         "switch": _cmd_switch,
         "ask": _cmd_ask,

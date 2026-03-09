@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from ulid import ULID
 
 
 def _utc_now() -> str:
@@ -20,43 +21,34 @@ def _parse_json_line(raw: str, lineno: int) -> dict:
     return record
 
 
-def _parse_parents(record: dict, lineno: int) -> list[int]:
+def _parse_parents(record: dict) -> list[str]:
     raw_parents = record.get("parents")
 
     if raw_parents is None:
-        legacy_parent = record.get("parent")
-        parents = [] if legacy_parent is None else [legacy_parent]
-    else:
-        if not isinstance(raw_parents, list):
-            raise ValueError(f"Line {lineno}: parents must be a list")
-        parents = raw_parents
+        return []
 
-    if any((not isinstance(p, int)) or isinstance(p, bool) for p in parents):
-        raise ValueError(f"Line {lineno}: parents must be list[int]")
+    if not isinstance(raw_parents, list):
+        raise ValueError("parents must be a list")
 
-    parents = list(dict.fromkeys(parents))
+    if any(not isinstance(p, str) for p in raw_parents):
+        raise ValueError("parents must be list[str] (ULID strings)")
 
-    if lineno in parents:
-        raise ValueError(f"Line {lineno}: node cannot be its own parent")
-
-    return parents
+    return list(dict.fromkeys(raw_parents))
 
 
-def _validate_checkpoint(record: dict, lineno: int) -> dict:
+def _validate_checkpoint(record: dict) -> str | None:
     active_node = record.get("active_node")
-    if active_node is not None and ((not isinstance(active_node, int)) or isinstance(active_node, bool)):
-        raise ValueError(f"Line {lineno}: checkpoint.active_node must be int or null")
-    return record
+    if active_node is not None and not isinstance(active_node, str):
+        raise ValueError("session.active_node must be str (ULID) or null")
+    return active_node
 
 
-def _parse_tombstone_target(record: dict, lineno: int) -> int | None:
-    target = record.get("target_line")
+def _parse_tombstone_target(record: dict) -> str | None:
+    target = record.get("target_id")
     if target is None:
         return None
-    if (not isinstance(target, int)) or isinstance(target, bool):
-        raise ValueError(f"Line {lineno}: tombstone.target_line must be int")
-    if target <= 0:
-        raise ValueError(f"Line {lineno}: tombstone.target_line must be positive")
+    if not isinstance(target, str):
+        raise ValueError("tombstone.target_id must be str (ULID)")
     return target
 
 
@@ -70,8 +62,9 @@ def _append_json_line(path: Path, record: dict) -> None:
 # ---------------------------------------------------------------------------
 
 
-def next_line_no(raw_lines: list[str]) -> int:
-    return len(raw_lines) + 1
+def generate_id() -> str:
+    """Generate a new ULID (Universally Unique Lexicographically Sortable Identifier)."""
+    return str(ULID())
 
 
 def init_jsonl(path: str | Path, graph_id: str | None = None) -> None:
@@ -87,30 +80,24 @@ def init_jsonl(path: str | Path, graph_id: str | None = None) -> None:
         "created_at": _utc_now(),
         "schema_version": 1,
     }
-    checkpoint = {
-        "type": "checkpoint",
-        "active_node": None,
-        "updated_at": _utc_now(),
-    }
     target.write_text(
-        json.dumps(meta, ensure_ascii=False) + "\n" + json.dumps(checkpoint, ensure_ascii=False) + "\n",
+        json.dumps(meta, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
 
 
 def load_raw(
     path: str | Path,
-) -> tuple[dict, dict, dict[int, dict], set[int], list[str]]:
+) -> tuple[dict, str | None, dict[str, dict], set[str]]:
     """Parse the JSONL file and return raw data without assembling domain objects.
 
     Returns:
-        (meta, checkpoint, node_records, deleted_lines, raw_lines)
+        (meta, active_node, node_records, deleted_ids)
 
         meta          — the meta record dict
-        checkpoint    — the last checkpoint record dict
-        node_records  — {lineno: {"q": ..., "a": ..., "sum": ..., "parents": [...]}}
-        deleted_lines — set of line numbers targeted by tombstone records
-        raw_lines     — the original text lines (used for line-number counting)
+        active_node   — the last session.active_node (str or None)
+        node_records  — {node_id: {"q": ..., "a": ..., "sum": ..., "parents": [...]}}
+        deleted_ids   — set of ULID strings targeted by tombstone records
     """
     target = Path(path)
     if not target.exists():
@@ -121,9 +108,9 @@ def load_raw(
         raise ValueError("JSONL must contain at least a meta record")
 
     meta: dict | None = None
-    checkpoint: dict | None = None
-    node_records: dict[int, dict] = {}
-    deleted_lines: set[int] = set()
+    active_node: str | None = None
+    node_records: dict[str, dict] = {}
+    deleted_ids: set[str] = set()
 
     for lineno, raw in enumerate(lines, start=1):
         stripped = raw.strip()
@@ -138,82 +125,38 @@ def load_raw(
                 meta = record
             continue
 
-        if record_type == "checkpoint":
-            checkpoint = _validate_checkpoint(record, lineno)
+        if record_type == "session":
+            active_node = _validate_checkpoint(record)
             continue
 
         if record_type == "tombstone":
-            target_line = _parse_tombstone_target(record, lineno)
-            if target_line is not None:
-                deleted_lines.add(target_line)
+            target_id = _parse_tombstone_target(record)
+            if target_id is not None:
+                deleted_ids.add(target_id)
             continue
 
         if record_type != "node":
             continue
 
+        if "id" not in record:
+            raise ValueError(f"Line {lineno}: node.id is required")
         if "q" not in record:
             raise ValueError(f"Line {lineno}: node.q is required")
 
-        node_records[lineno] = {
+        node_id = record["id"]
+        node_records[node_id] = {
             "q": record["q"],
             "a": record.get("a"),
             "sum": record.get("sum"),
-            "parents": _parse_parents(record, lineno),
+            "parents": _parse_parents(record),
         }
 
     if meta is None:
         raise ValueError("JSONL missing meta record")
 
-    if checkpoint is None:
-        checkpoint = {
-            "type": "checkpoint",
-            "active_node": None,
-            "updated_at": _utc_now(),
-        }
-
-    return meta, checkpoint, node_records, deleted_lines, lines
+    return meta, active_node, node_records, deleted_ids
 
 
 def append_raw(path: Path, record: dict) -> None:
     """Append a single JSON record to the JSONL file."""
     _append_json_line(path, record)
-
-
-def prune_redundant_checkpoints(path: str | Path) -> dict:
-    target = Path(path)
-    if not target.exists():
-        raise FileNotFoundError(f"JSONL file does not exist: {target}")
-
-    lines = target.read_text(encoding="utf-8").splitlines()
-    checkpoint_indexes: list[int] = []
-
-    for idx, raw in enumerate(lines):
-        stripped = raw.strip()
-        if not stripped:
-            continue
-        record = _parse_json_line(stripped, idx + 1)
-        if record.get("type") == "checkpoint":
-            checkpoint_indexes.append(idx)
-
-    if len(checkpoint_indexes) <= 1:
-        return {
-            "removed": 0,
-            "kept_line": (checkpoint_indexes[0] + 1) if checkpoint_indexes else None,
-        }
-
-    keep_idx = checkpoint_indexes[-1]
-    removed = 0
-
-    for idx in checkpoint_indexes[:-1]:
-        tombstone = {
-            "type": "tombstone",
-            "reason": "ckpt",
-        }
-        lines[idx] = json.dumps(tombstone, ensure_ascii=False)
-        removed += 1
-
-    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return {
-        "removed": removed,
-        "kept_line": keep_idx + 1,
-    }
