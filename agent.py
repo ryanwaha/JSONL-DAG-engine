@@ -17,7 +17,13 @@ class AgentResponse(BaseModel):
     summary: str = Field(description="dense summary of the reply")
 
 
+class CompressionResponse(BaseModel):
+    summary: str = Field(description="1-2 sentence branch summary")
+    keyword: list[str] = Field(description="key terms, code names, error messages")
+
+
 _structured_model: Any = None
+_compression_model: Any = None  # C7: separate singleton for CompressionResponse schema
 
 
 def _build_structured_model() -> Any:
@@ -48,6 +54,36 @@ def _get_structured_model() -> Any:
     if _structured_model is None:
         _structured_model = _build_structured_model()
     return _structured_model
+
+
+def _build_compression_model() -> Any:
+    load_dotenv()
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise AgentError("GEMINI_API_KEY is not set. Please configure it in your environment.")
+
+    try:
+        from langchain_google_genai import ChatGoogleGenerativeAI
+    except ModuleNotFoundError as exc:
+        raise AgentError(
+            "Missing dependency `langchain_google_genai`. Install it to enable compression."
+        ) from exc
+
+    model = ChatGoogleGenerativeAI(
+        model="gemini-2.5-flash-lite",
+        google_api_key=api_key,
+    )
+    return model.with_structured_output(
+        schema=CompressionResponse.model_json_schema(),
+        method="json_schema",
+    )
+
+
+def _get_compression_model() -> Any:
+    global _compression_model
+    if _compression_model is None:
+        _compression_model = _build_compression_model()
+    return _compression_model
 
 
 def _coerce_response(raw: Any) -> AgentResponse:
@@ -100,3 +136,22 @@ def generate(prompt: str) -> AgentResponse:
         raise AgentError(_format_invoke_error(exc)) from exc
 
     return _coerce_response(raw)
+
+
+def generate_compression(prompt: str) -> CompressionResponse:
+    if not prompt.strip():
+        raise ValueError("prompt cannot be empty")
+
+    try:
+        raw = _get_compression_model().invoke(prompt)
+    except AgentError:
+        raise
+    except Exception as exc:
+        raise AgentError(_format_invoke_error(exc)) from exc
+
+    if isinstance(raw, CompressionResponse):
+        return raw
+    try:
+        return CompressionResponse.model_validate(raw)
+    except Exception as exc:
+        raise AgentError(f"Compression response did not match expected schema: {exc}") from exc

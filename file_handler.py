@@ -1,9 +1,20 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from ulid import ULID
+
+
+@dataclass
+class LoadResult:
+    """Structured return type from load_raw(), replacing the legacy 4-tuple."""
+    meta: dict
+    active_node: str | None
+    node_records: dict[str, dict]
+    deleted_ids: set[str]
+    session_records: list[dict] = field(default_factory=list)
 
 
 def _utc_now() -> str:
@@ -86,18 +97,16 @@ def init_jsonl(path: str | Path, graph_id: str | None = None) -> None:
     )
 
 
-def load_raw(
-    path: str | Path,
-) -> tuple[dict, str | None, dict[str, dict], set[str]]:
+def load_raw(path: str | Path) -> LoadResult:
     """Parse the JSONL file and return raw data without assembling domain objects.
 
-    Returns:
-        (meta, active_node, node_records, deleted_ids)
-
-        meta          — the meta record dict
-        active_node   — the last session.active_node (str or None)
-        node_records  — {node_id: {"q": ..., "a": ..., "sum": ..., "parents": [...]}}
-        deleted_ids   — set of ULID strings targeted by tombstone records
+    Returns a LoadResult with:
+        meta            — the meta record dict
+        active_node     — the last session.active_node (str or None)
+        node_records    — {node_id: {"q", "a", "sum", "parents", "created_at",
+                                     "compressed", "keyword", "scope"}}
+        deleted_ids     — set of ULID strings targeted by tombstone records
+        session_records — list of full session record dicts (history + narratives)
     """
     target = Path(path)
     if not target.exists():
@@ -111,6 +120,7 @@ def load_raw(
     active_node: str | None = None
     node_records: dict[str, dict] = {}
     deleted_ids: set[str] = set()
+    session_records: list[dict] = []
 
     for lineno, raw in enumerate(lines, start=1):
         stripped = raw.strip()
@@ -127,6 +137,7 @@ def load_raw(
 
         if record_type == "session":
             active_node = _validate_checkpoint(record)
+            session_records.append(record)  # collect full record (may contain narrative)
             continue
 
         if record_type == "tombstone":
@@ -149,12 +160,22 @@ def load_raw(
             "a": record.get("a"),
             "sum": record.get("sum"),
             "parents": _parse_parents(record),
+            "created_at": record.get("created_at", ""),
+            "compressed": record.get("compressed", False),
+            "keyword": record.get("keyword", []),
+            "scope": record.get("scope", []),
         }
 
     if meta is None:
         raise ValueError("JSONL missing meta record")
 
-    return meta, active_node, node_records, deleted_ids
+    return LoadResult(
+        meta=meta,
+        active_node=active_node,
+        node_records=node_records,
+        deleted_ids=deleted_ids,
+        session_records=session_records,
+    )
 
 
 def append_raw(path: Path, record: dict) -> None:

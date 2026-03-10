@@ -6,13 +6,29 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Protocol
 
 import file_handler
 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+# ---------------------------------------------------------------------------
+# Compression types (DI interface)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class CompressionResult:
+    summary: str
+    keyword: list[str]
+
+
+class CompressionCallback(Protocol):
+    def compress(self, nodes: list) -> CompressionResult:
+        ...
 
 
 # ---------------------------------------------------------------------------
@@ -27,20 +43,30 @@ class Node:
     a: Optional[str]
     sum: Optional[str]
     parents: list[str] = field(default_factory=list)
+    created_at: str = ""
+    compressed: bool = False
+    keyword: list[str] = field(default_factory=list)
+    scope: list[str] = field(default_factory=list)
 
     @property
     def is_root(self) -> bool:
         return len(self.parents) == 0
 
     def to_record(self) -> dict:
-        return {
+        record: dict = {
             "type": "node",
             "id": self.id,
             "parents": self.parents,
             "q": self.q,
             "a": self.a,
             "sum": self.sum,
+            "created_at": self.created_at,
         }
+        if self.compressed:
+            record["compressed"] = True
+            record["keyword"] = self.keyword
+            record["scope"] = self.scope
+        return record
 
     def dump(self) -> str:
         return json.dumps(self.to_record(), ensure_ascii=False)
@@ -54,6 +80,7 @@ class Graph:
     children: dict[str, list[str]] = field(default_factory=dict)
     session_id: str = field(default_factory=file_handler.generate_id)
     started_at: str = field(default_factory=_utc_now)
+    session_records: list[dict] = field(default_factory=list)
 
     def _register_node(self, node: Node) -> None:
         """Add node to graph and update children index. Pure memory op."""
@@ -175,24 +202,24 @@ class Graph:
 # ---------------------------------------------------------------------------
 
 
-def _assemble_graph(
-    meta: dict,
-    active_node: Optional[str],
-    node_records: dict[str, dict],
-    deleted_ids: set[str],
-) -> Graph:
-    """Build a Graph from raw parsed data returned by file_handler.load_raw()."""
-    graph = Graph(meta=meta, active_node=active_node)
+def _assemble_graph(result: file_handler.LoadResult) -> Graph:
+    """Build a Graph from a LoadResult returned by file_handler.load_raw()."""
+    graph = Graph(
+        meta=result.meta,
+        active_node=result.active_node,
+        session_records=result.session_records,
+    )
 
-    for node_id in sorted(node_records):
-        record = node_records[node_id]
-        if node_id in deleted_ids:
+    for node_id in sorted(result.node_records):
+        record = result.node_records[node_id]
+        if node_id in result.deleted_ids:
             node = Node(
                 id=node_id,
                 q=f"[deleted {node_id[:8]}]",
                 a=None,
                 sum="placeholder for deleted node",
                 parents=record["parents"],
+                created_at=record.get("created_at", ""),
             )
         else:
             node = Node(
@@ -201,6 +228,10 @@ def _assemble_graph(
                 a=record["a"],
                 sum=record["sum"],
                 parents=record["parents"],
+                created_at=record.get("created_at", ""),
+                compressed=record.get("compressed", False),
+                keyword=record.get("keyword", []),
+                scope=record.get("scope", []),
             )
         graph.nodes[node_id] = node
 
@@ -365,8 +396,7 @@ def _build_topology_record(graph: Graph, line_index: dict[str, int]) -> dict:
 
 
 def load(path: str | Path) -> Graph:
-    meta, active_node, node_records, deleted_ids = file_handler.load_raw(path)
-    return _assemble_graph(meta, active_node, node_records, deleted_ids)
+    return _assemble_graph(file_handler.load_raw(path))
 
 
 def append_node(
@@ -392,7 +422,7 @@ def append_node(
             )
 
     # Generate ULID + create Node
-    node = Node(id=file_handler.generate_id(), q=q, a=a, sum=sum_text, parents=parents)
+    node = Node(id=file_handler.generate_id(), q=q, a=a, sum=sum_text, parents=parents, created_at=_utc_now())
 
     # Mutate memory (delegates to Graph method)
     graph._register_node(node)
@@ -402,18 +432,72 @@ def append_node(
     return node
 
 
-def write_session(graph: Graph, path: Path) -> None:
-    """Append session record on exit (active_node persistence)."""
+def write_session(graph: Graph, path: Path, narrative: str | None = None) -> None:
+    """Append session record on exit (active_node persistence + optional narrative)."""
     if graph.active_node is None:
         return
-    record = {
+    record: dict = {
         "type": "session",
         "session_id": graph.session_id,
         "active_node": graph.active_node,
         "started_at": graph.started_at,
         "ended_at": _utc_now(),
     }
+    if narrative:
+        record["narrative"] = narrative
     file_handler.append_raw(path, record)
+
+
+def detect_abandoned_branch(graph: Graph, old_active: str, new_active: str) -> list[Node]:
+    """Return nodes on the old branch not shared with the new active path.
+
+    Returns empty list when:
+    - old == new (no movement)
+    - new is an ancestor of old (same-path backtracking, C1 guard)
+    - No divergent nodes exist
+    """
+    if old_active == new_active:
+        return []
+
+    old_ancestor_ids = {n.id for n in graph.flattened_ancestors(old_active, include_self=True)}
+
+    # C1: new is an ancestor of old → same-path backtracking, do not compress
+    if new_active in old_ancestor_ids:
+        return []
+
+    new_ancestor_ids = {n.id for n in graph.flattened_ancestors(new_active, include_self=True)}
+    old_path = graph.flattened_ancestors(old_active, include_self=True)
+
+    return [
+        n for n in old_path
+        if n.id not in new_ancestor_ids
+        and not n.compressed
+        and not n.q.startswith("[deleted")
+    ]
+
+
+def append_compression_node(
+    graph: Graph,
+    path: Path,
+    branch_leaf_id: str,
+    result: CompressionResult,
+    scope_ids: list[str],
+) -> Node:
+    """Create a compression node pinned as child of the branch leaf and persist it."""
+    node = Node(
+        id=file_handler.generate_id(),
+        q="[compressed branch summary]",
+        a=None,
+        sum=result.summary,
+        parents=[branch_leaf_id],
+        created_at=_utc_now(),
+        compressed=True,
+        keyword=result.keyword,
+        scope=scope_ids,
+    )
+    graph._register_node(node)
+    file_handler.append_raw(path, node.to_record())
+    return node
 
 
 def delete_node(graph: Graph, path: Path, target_id: str) -> dict:
@@ -457,8 +541,7 @@ def maintain(path: Path, operations: list[str] | None = None) -> None:
     """
     ops = operations or ["compact", "reorder", "rebuild_index"]
     lines = Path(path).read_text(encoding="utf-8").splitlines()
-    meta, active_node, node_records, deleted_ids = file_handler.load_raw(path)
-    graph = _assemble_graph(meta, active_node, node_records, deleted_ids)
+    graph = _assemble_graph(file_handler.load_raw(path))
 
     line_index: dict[str, int] = {}
     for op in ops:
@@ -587,8 +670,12 @@ from file_handler import init_jsonl, generate_id  # noqa: E402
 __all__ = [
     "Node",
     "Graph",
+    "CompressionResult",
+    "CompressionCallback",
     "load",
     "append_node",
+    "append_compression_node",
+    "detect_abandoned_branch",
     "delete_node",
     "write_session",
     "maintain",

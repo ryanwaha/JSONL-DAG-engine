@@ -3,12 +3,16 @@ from __future__ import annotations
 import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import cast
 
 from dag_engine import (
     Graph,
     Node,
+    CompressionResult,
+    append_compression_node,
     append_node,
     delete_node,
+    detect_abandoned_branch,
     init_jsonl,
     load,
     maintain,
@@ -16,10 +20,49 @@ from dag_engine import (
     write_session,
 )
 from prompt_builder import PromptBuilder
-from agent import AgentError, generate
+from agent import AgentError, CompressionResponse, generate, generate_compression
 
 
 JSONL_DIR = Path("jsonls")
+
+
+class StubCompressionCallback:
+    """Offline fallback: concatenates L1 sums, no model call."""
+
+    def compress(self, nodes: list[Node]) -> CompressionResult:
+        sums = cast(list[str], [n.sum for n in nodes if n.sum and not n.q.startswith("[deleted")])
+        return CompressionResult(
+            summary=" | ".join(sums) if sums else "(empty branch)",
+            keyword=[],
+        )
+
+
+class LlmCompressionCallback:
+    """Real implementation: calls Gemini to generate branch summary + keywords."""
+
+    def compress(self, nodes: list[Node]) -> CompressionResult:
+        text = "\n".join(
+            f"Q: {n.q}\nA: {n.a}"
+            for n in nodes
+            if not n.q.startswith("[deleted") and n.a
+        )
+        if not text.strip():
+            return CompressionResult(summary="(empty branch)", keyword=[])
+
+        prompt = (
+            "Compress this conversation branch into a concise summary and key terms.\n\n"
+            + text
+        )
+        try:
+            resp = generate_compression(prompt)
+            return CompressionResult(summary=resp.summary, keyword=resp.keyword)
+        except Exception:
+            # Fallback to L1 sums on any model failure
+            sums = cast(list[str], [n.sum for n in nodes if n.sum and not n.q.startswith("[deleted")])
+            return CompressionResult(
+                summary=" | ".join(sums) if sums else "(compression failed)",
+                keyword=[],
+            )
 
 HELP_TEXT = """Commands:
   help                       Show this help.
@@ -53,6 +96,7 @@ class CliState:
     current_path: Path | None = None
     prompt_builder: PromptBuilder = field(default_factory=PromptBuilder)
     graph: Graph | None = None
+    compression_callback: LlmCompressionCallback = field(default_factory=LlmCompressionCallback)
 
 
 def _normalize_name(name: str) -> str:
@@ -163,6 +207,7 @@ def _cmd_status(state: CliState, _: list[str]) -> bool:
     result = _ensure_graph(state)
     if result is None:
         return True
+    assert result is not None
     target, graph = result
 
     print(f"file: {target.name}")
@@ -175,7 +220,8 @@ def _cmd_show(state: CliState, _: list[str]) -> bool:
     result = _ensure_graph(state)
     if result is None:
         return True
-    _, graph = result
+    assert result is not None
+    _, graph = result # type: ignore
 
     if graph.active_node is None:
         print("(active node is null)")
@@ -197,7 +243,8 @@ def _cmd_paths(state: CliState, _: list[str]) -> bool:
     result = _ensure_graph(state)
     if result is None:
         return True
-    _, graph = result
+    assert result is not None
+    _, graph = result # type: ignore
 
     paths = graph.active_paths()
     if not paths:
@@ -214,6 +261,7 @@ def _cmd_render(state: CliState, args: list[str]) -> bool:
     result = _ensure_graph(state)
     if result is None:
         return True
+    assert result is not None
     target, graph = result
 
     if len(args) > 1:
@@ -240,6 +288,7 @@ def _cmd_delete(state: CliState, args: list[str]) -> bool:
     result = _ensure_graph(state)
     if result is None:
         return True
+    assert result is not None
     target, graph = result
 
     if len(args) != 1:
@@ -277,7 +326,8 @@ def _cmd_switch(state: CliState, args: list[str]) -> bool:
     result = _ensure_graph(state)
     if result is None:
         return True
-    _, graph = result
+    assert result is not None
+    target, graph = result
 
     if len(args) != 1:
         _print_error("Usage: switch <id>")
@@ -287,8 +337,26 @@ def _cmd_switch(state: CliState, args: list[str]) -> bool:
     if target_id is None:
         return True
 
+    target_node = graph.nodes[target_id]
+    if target_node.compressed:
+        hint = target_node.parents[0][:8] if target_node.parents else "?"
+        _print_error(f"{target_id[:8]} is a compression node. Switch to its parent instead: {hint}")
+        return True
+
+    old_active = graph.active_node
     graph.active_node = target_id
     print(f"active_node switched to {target_id[:8]}")
+
+    # Trigger branch compression for abandoned branch (if any)
+    if old_active and old_active != target_id:
+        branch = detect_abandoned_branch(graph, old_active, target_id)
+        if branch:
+            compression_result = state.compression_callback.compress(branch)
+            leaf_id = branch[-1].id
+            scope_ids = [n.id for n in branch]
+            cnode = append_compression_node(graph, target, leaf_id, compression_result, scope_ids)
+            print(f"compressed branch: {cnode.id[:8]} ({len(branch)} nodes)")
+
     return True
 
 
@@ -296,6 +364,7 @@ def _cmd_ask(state: CliState, args: list[str]) -> bool:
     result = _ensure_graph(state)
     if result is None:
         return True
+    assert result is not None
     target, graph = result
 
     if not args:
@@ -305,6 +374,10 @@ def _cmd_ask(state: CliState, args: list[str]) -> bool:
     query = " ".join(args).strip()
     if not query:
         _print_error("query cannot be empty")
+        return True
+
+    if graph.active_node and graph.nodes[graph.active_node].compressed:
+        _print_error("Cannot ask from a compression node. Switch to a real node first.")
         return True
 
     try:
@@ -380,6 +453,7 @@ def _cmd_merge(state: CliState, args: list[str]) -> bool:
     result = _ensure_graph(state)
     if result is None:
         return True
+    assert result is not None
     target, graph = result
 
     if len(args) < 2:
@@ -390,10 +464,31 @@ def _cmd_merge(state: CliState, args: list[str]) -> bool:
     if parent_ids is None:
         return True
 
+    compressed_parents = [pid for pid in parent_ids if graph.nodes[pid].compressed]
+    if compressed_parents:
+        for pid in compressed_parents:
+            hint = graph.nodes[pid].parents[0][:8] if graph.nodes[pid].parents else "?"
+            _print_error(f"{pid[:8]} is a compression node. Use its parent instead: {hint}")
+        return True
+
     query = " ".join(args[1:]).strip()
     if not query:
         _print_error("query cannot be empty")
         return True
+
+    # C4: compress abandoned branches BEFORE creating the merge node
+    # (after append_node, detect_abandoned_branch diff would be empty)
+    current_active = graph.active_node
+    for parent_id in parent_ids:
+        if parent_id == current_active:
+            continue
+        branch = detect_abandoned_branch(graph, parent_id, parent_ids[0])
+        if branch:
+            compression_result = state.compression_callback.compress(branch)
+            leaf_id = branch[-1].id
+            scope_ids = [n.id for n in branch]
+            cnode = append_compression_node(graph, target, leaf_id, compression_result, scope_ids)
+            print(f"compressed branch: {cnode.id[:8]} ({len(branch)} nodes)")
 
     try:
         context_nodes = _collect_merge_context(graph, parent_ids)
@@ -430,7 +525,8 @@ def _cmd_maintain(state: CliState, _: list[str]) -> bool:
     result = _ensure_graph(state)
     if result is None:
         return True
-    target, _ = result
+    assert result is not None
+    target, _ = result # type: ignore
 
     try:
         maintain(target)
@@ -443,10 +539,40 @@ def _cmd_maintain(state: CliState, _: list[str]) -> bool:
     return True
 
 
+def _generate_session_narrative(graph: Graph) -> str | None:
+    """Generate a 1-2 sentence narrative from nodes created in the current session.
+
+    Falls back to concatenating L1 sums if the model call fails.
+    Returns None if there are no session nodes with summaries.
+    """
+    session_nodes = [
+        n for n in graph.nodes.values()
+        if n.created_at >= graph.started_at
+        and not n.q.startswith("[deleted")
+        and not n.compressed
+        and n.sum
+    ]
+    if not session_nodes:
+        return None
+
+    sums = cast(list[str], [n.sum for n in session_nodes])
+    prompt = (
+        "Summarize what happened in this conversation session in 1-2 sentences. "
+        "Focus on topics explored and conclusions reached.\n\n"
+        + "\n".join(f"- {s}" for s in sums)
+    )
+    try:
+        resp = generate(prompt)
+        return resp.summary
+    except Exception:
+        return " | ".join(sums)  # fallback: join L1 sums
+
+
 def _cmd_exit(state: CliState, __: list[str]) -> bool:
     if state.graph is not None and state.current_path is not None:
         try:
-            write_session(state.graph, state.current_path)
+            narrative = _generate_session_narrative(state.graph)
+            write_session(state.graph, state.current_path, narrative=narrative)
         except Exception as exc:
             _print_error(f"Warning: failed to write session: {exc}")
     return False

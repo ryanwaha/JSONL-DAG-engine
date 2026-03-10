@@ -23,12 +23,13 @@
 - [x] `prompt.md` 覆寫機制（build() 後覆寫供檢查，`PromptBuilder.prompt_dump_path`）
 
 ### 壓縮層
-- [ ] Layer 1：同步 sum（現有，調整欄位）
-- [ ] Layer 2：異步分支壓縮（compression node + keyword）
-- [ ] Layer 3 靜態：session.narrative（session 結束時寫入）
-- [ ] Layer 3 動態：prompt build 時即時生成（不儲存）
-- [ ] CompressionCallback Protocol（DI 介面）
-- [ ] Progressive Enhancement fallback（Layer 2 未完成時用 Layer 1 sum）
+- [x] Layer 1：同步 sum（現有，調整欄位；Node.created_at 用於 session 邊界）
+- [x] Layer 2：異步分支壓縮（compression node + keyword；LlmCompressionCallback + Stub）
+- [x] Layer 3 靜態：session.narrative（session 結束時寫入；_generate_session_narrative）
+- [x] Layer 3 動態：prompt build 時即時生成（不儲存；_render_time_flow Part B）
+- [x] CompressionCallback Protocol（DI 介面；dag_engine.CompressionCallback）
+- [x] Progressive Enhancement fallback（Layer 2 未完成時用 Layer 1 sum；_find_side_branches）
+- Trade-off: scope 孤兒問題 — compact 後 compression node.scope 可能含懸空 ID，屬 metadata 不影響 DAG 連通性
 
 ### Undo/Redo
 - [ ] 單層 undo（in-memory 標記 undone，defer tombstone）
