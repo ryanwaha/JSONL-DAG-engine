@@ -533,6 +533,20 @@ def delete_node(graph: Graph, path: Path, target_id: str) -> dict:
     return {"target_id": target_id, "already_deleted": False, "is_branch": is_branch, "is_merge": is_merge}
 
 
+def write_tombstone(path: Path, node_id: str) -> None:
+    """Write a tombstone record to disk without modifying in-memory graph.
+
+    Used to flush deferred deletes (e.g. undo/redo cache eviction).
+    """
+    record = {
+        "type": "tombstone",
+        "target_id": node_id,
+        "reason": "node_deleted",
+        "deleted_at": _utc_now(),
+    }
+    file_handler.append_raw(path, record)
+
+
 def maintain(path: Path, operations: list[str] | None = None) -> None:
     """Apply maintenance operations and write a fresh topology record.
 

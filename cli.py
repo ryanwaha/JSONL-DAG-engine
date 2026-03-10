@@ -18,6 +18,7 @@ from dag_engine import (
     maintain,
     render_topology_svg,
     write_session,
+    write_tombstone,
 )
 from prompt_builder import PromptBuilder
 from agent import AgentError, CompressionResponse, generate, generate_compression
@@ -77,6 +78,8 @@ HELP_TEXT = """Commands:
   switch <id>                Switch active node (id is 8-char ULID prefix).
   ask <text...>              Ask model and append node.
   merge <ids> <text...>      Ask model with multiple parent nodes, ids like abc1,def2.
+  undo                       Undo last ask/merge (single-layer, in-memory).
+  redo                       Redo last undone ask/merge.
   maintain                   Compact + reorder + rebuild index.
   exit                       Exit CLI and save session.
 
@@ -92,11 +95,20 @@ Examples:
 
 
 @dataclass
+class UndoEntry:
+    action: str           # "ask" | "merge"
+    node: Node            # the created node (preserved for redo restoration)
+    prev_active: str | None  # active_node before the action
+
+
+@dataclass
 class CliState:
     current_path: Path | None = None
     prompt_builder: PromptBuilder = field(default_factory=PromptBuilder)
     graph: Graph | None = None
     compression_callback: LlmCompressionCallback = field(default_factory=LlmCompressionCallback)
+    undo_entry: UndoEntry | None = None
+    redo_entry: UndoEntry | None = None
 
 
 def _normalize_name(name: str) -> str:
@@ -395,6 +407,7 @@ def _cmd_ask(state: CliState, args: list[str]) -> bool:
         _print_error(str(exc))
         return True
 
+    prev_active = graph.active_node
     parents = [] if graph.active_node is None else [graph.active_node]
 
     try:
@@ -410,6 +423,10 @@ def _cmd_ask(state: CliState, args: list[str]) -> bool:
     except Exception as exc:
         _print_error(str(exc))
         return True
+
+    # Flush redo cache (new action invalidates redo history), then record undo
+    _flush_redo_cache(state, target)
+    state.undo_entry = UndoEntry(action="ask", node=node, prev_active=prev_active)
 
     print(f"[{node.id[:8]}] {response.message}")
     print(f"summary: {response.summary}")
@@ -501,6 +518,8 @@ def _cmd_merge(state: CliState, args: list[str]) -> bool:
         _print_error(str(exc))
         return True
 
+    prev_active = current_active
+
     try:
         node = append_node(
             graph,
@@ -515,9 +534,66 @@ def _cmd_merge(state: CliState, args: list[str]) -> bool:
         _print_error(str(exc))
         return True
 
+    # Flush redo cache, then record undo
+    _flush_redo_cache(state, target)
+    state.undo_entry = UndoEntry(action="merge", node=node, prev_active=prev_active)
+
     print(f"[{node.id[:8]}] {response.message}")
     print(f"summary: {response.summary}")
     print(f"merged_parents: {[p[:8] for p in parent_ids]}")
+    return True
+
+
+def _flush_redo_cache(state: CliState, path: Path) -> None:
+    """Write tombstone for undone node and clear redo_entry.
+
+    Called when a new action invalidates the redo history, or on exit.
+    """
+    if state.redo_entry is None:
+        return
+    write_tombstone(path, state.redo_entry.node.id)
+    state.redo_entry = None
+
+
+def _cmd_undo(state: CliState, _: list[str]) -> bool:
+    if state.undo_entry is None:
+        print("nothing to undo")
+        return True
+    entry = state.undo_entry
+    state.undo_entry = None
+    state.redo_entry = entry
+
+    graph = state.graph
+    assert graph is not None
+
+    # Remove node from graph in-memory (no disk write yet)
+    node = entry.node
+    graph.nodes.pop(node.id, None)
+    for parent in node.parents:
+        siblings = graph.children.get(parent, [])
+        if node.id in siblings:
+            siblings.remove(node.id)
+
+    graph.active_node = entry.prev_active
+    print(f"undone: {node.id[:8]} (restore with `redo`)")
+    return True
+
+
+def _cmd_redo(state: CliState, _: list[str]) -> bool:
+    if state.redo_entry is None:
+        print("nothing to redo")
+        return True
+    entry = state.redo_entry
+    state.redo_entry = None
+    state.undo_entry = entry
+
+    graph = state.graph
+    assert graph is not None
+
+    # Restore node to graph in-memory
+    graph._register_node(entry.node)
+    graph.active_node = entry.node.id
+    print(f"redone: {entry.node.id[:8]}")
     return True
 
 
@@ -570,6 +646,8 @@ def _generate_session_narrative(graph: Graph) -> str | None:
 
 def _cmd_exit(state: CliState, __: list[str]) -> bool:
     if state.graph is not None and state.current_path is not None:
+        # Flush redo cache: undone node must be tombstoned before session ends
+        _flush_redo_cache(state, state.current_path)
         try:
             narrative = _generate_session_narrative(state.graph)
             write_session(state.graph, state.current_path, narrative=narrative)
@@ -595,6 +673,8 @@ def main() -> None:
         "switch": _cmd_switch,
         "ask": _cmd_ask,
         "merge": _cmd_merge,
+        "undo": _cmd_undo,
+        "redo": _cmd_redo,
         "maintain": _cmd_maintain,
         "exit": _cmd_exit,
         "quit": _cmd_exit,

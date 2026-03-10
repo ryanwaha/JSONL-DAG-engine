@@ -32,9 +32,9 @@
 - Trade-off: scope 孤兒問題 — compact 後 compression node.scope 可能含懸空 ID，屬 metadata 不影響 DAG 連通性
 
 ### Undo/Redo
-- [ ] 單層 undo（in-memory 標記 undone，defer tombstone）
-- [ ] 單層 redo（清除 undone 標記）
-- [ ] 新操作覆蓋 redo cache（此時寫入 tombstone）
+- [x] 單層 undo（in-memory 標記 undone，defer tombstone）
+- [x] 單層 redo（清除 undone 標記）
+- [x] 新操作覆蓋 redo cache（此時寫入 tombstone）
 
 ### 維護操作
 - [x] 統一 `maintain()` pipeline
