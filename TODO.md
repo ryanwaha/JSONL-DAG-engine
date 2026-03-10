@@ -46,8 +46,8 @@
 - [x] 移除現有 logging 系統（_setup_file_logger 等）
 - [x] 只保留 prompt.md 覆寫機制
 
-### 未決事項（不 block 實作）
-- ID 格式最終選擇
-- Obsidian \[\[wikilinks\]\] 衝突處理策略
-- Layer 3 動態部分生成者（小模型 vs 主模型）
-- Context Strategy 演算法擴充（subtree / window / token-budget）
+### 未決事項（已裁決）
+- ID 格式：維持 ULID，不改動
+- Obsidian \[\[wikilinks\]\] 衝突處理：暫不處理
+- Layer 3 動態部分生成者：統一由主模型負責（`generate()` 同一 backend）
+- Context Strategy 演算法擴充：擱置

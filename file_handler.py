@@ -47,7 +47,7 @@ def _parse_parents(record: dict) -> list[str]:
     return list(dict.fromkeys(raw_parents))
 
 
-def _validate_checkpoint(record: dict) -> str | None:
+def _validate_session(record: dict) -> str | None:
     active_node = record.get("active_node")
     if active_node is not None and not isinstance(active_node, str):
         raise ValueError("session.active_node must be str (ULID) or null")
@@ -136,7 +136,7 @@ def load_raw(path: str | Path) -> LoadResult:
             continue
 
         if record_type == "session":
-            active_node = _validate_checkpoint(record)
+            active_node = _validate_session(record)
             session_records.append(record)  # collect full record (may contain narrative)
             continue
 

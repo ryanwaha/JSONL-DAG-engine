@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Optional, Protocol
 
 import file_handler
+from file_handler import init_jsonl, generate_id  # re-exported in __all__
 
 
 def _utc_now() -> str:
@@ -547,6 +548,43 @@ def write_tombstone(path: Path, node_id: str) -> None:
     file_handler.append_raw(path, record)
 
 
+def switch_active(
+    graph: Graph,
+    path: Path,
+    target_id: str,
+    compression_callback: CompressionCallback | None = None,
+) -> Node | None:
+    """Move active_node to target_id and optionally compress the abandoned branch.
+
+    Returns the compression Node if one was created, else None.
+    Raises ValueError if target_id is not in the graph or is a compression node.
+    """
+    if target_id not in graph.nodes:
+        raise ValueError(f"Node {target_id} not found")
+
+    target_node = graph.nodes[target_id]
+    if target_node.compressed:
+        hint = target_node.parents[0][:8] if target_node.parents else "?"
+        raise ValueError(
+            f"{target_id[:8]} is a compression node. Switch to its parent instead: {hint}"
+        )
+
+    old_active = graph.active_node
+    graph.active_node = target_id
+
+    if compression_callback is None or old_active is None or old_active == target_id:
+        return None
+
+    branch = detect_abandoned_branch(graph, old_active, target_id)
+    if not branch:
+        return None
+
+    result = compression_callback.compress(branch)
+    leaf_id = branch[-1].id
+    scope_ids = [n.id for n in branch]
+    return append_compression_node(graph, path, leaf_id, result, scope_ids)
+
+
 def maintain(path: Path, operations: list[str] | None = None) -> None:
     """Apply maintenance operations and write a fresh topology record.
 
@@ -678,9 +716,6 @@ def render_topology_svg(graph: Graph, path: Path, output_path: str | Path | None
     return out
 
 
-# Re-export from file_handler so callers only need to import dag_engine
-from file_handler import init_jsonl, generate_id  # noqa: E402
-
 __all__ = [
     "Node",
     "Graph",
@@ -692,6 +727,8 @@ __all__ = [
     "detect_abandoned_branch",
     "delete_node",
     "write_session",
+    "write_tombstone",
+    "switch_active",
     "maintain",
     "render_topology_svg",
     "init_jsonl",

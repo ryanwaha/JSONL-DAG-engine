@@ -29,7 +29,7 @@ _compression_model: Any = None  # C7: separate singleton for CompressionResponse
 
 def _get_backend() -> str:
     """Return the active LLM backend: 'gemini' (default) or 'ollama'."""
-    return os.getenv("LLM_BACKEND", "ollama").lower()
+    return os.getenv("LLM_BACKEND", "gemini").lower()
 
 
 # Prompt suffixes injected by the Ollama wrapper — tells the model exactly what JSON to emit

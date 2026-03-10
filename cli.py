@@ -17,6 +17,7 @@ from dag_engine import (
     load,
     maintain,
     render_topology_svg,
+    switch_active,
     write_session,
     write_tombstone,
 )
@@ -331,6 +332,11 @@ def _cmd_delete(state: CliState, args: list[str]) -> bool:
         print(f"{target_id[:8]} is already deleted (placeholder kept).")
     else:
         print(f"deleted: {target_id[:8]}")
+        # If the deleted node was active, retreat to its first parent
+        if graph.active_node == target_id:
+            node = graph.nodes[target_id]
+            graph.active_node = node.parents[0] if node.parents else None
+            print(f"active_node retreated to {graph.active_node[:8] if graph.active_node else 'None'}")
     return True
 
 
@@ -349,25 +355,15 @@ def _cmd_switch(state: CliState, args: list[str]) -> bool:
     if target_id is None:
         return True
 
-    target_node = graph.nodes[target_id]
-    if target_node.compressed:
-        hint = target_node.parents[0][:8] if target_node.parents else "?"
-        _print_error(f"{target_id[:8]} is a compression node. Switch to its parent instead: {hint}")
+    try:
+        cnode = switch_active(graph, target, target_id, state.compression_callback)
+    except ValueError as exc:
+        _print_error(str(exc))
         return True
 
-    old_active = graph.active_node
-    graph.active_node = target_id
     print(f"active_node switched to {target_id[:8]}")
-
-    # Trigger branch compression for abandoned branch (if any)
-    if old_active and old_active != target_id:
-        branch = detect_abandoned_branch(graph, old_active, target_id)
-        if branch:
-            compression_result = state.compression_callback.compress(branch)
-            leaf_id = branch[-1].id
-            scope_ids = [n.id for n in branch]
-            cnode = append_compression_node(graph, target, leaf_id, compression_result, scope_ids)
-            print(f"compressed branch: {cnode.id[:8]} ({len(branch)} nodes)")
+    if cnode is not None:
+        print(f"compressed branch: {cnode.id[:8]}")
 
     return True
 
