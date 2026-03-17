@@ -48,6 +48,7 @@ class Node:
     compressed: bool = False
     keyword: list[str] = field(default_factory=list)
     scope: list[str] = field(default_factory=list)
+    log_ref: int | None = None
 
     @property
     def is_root(self) -> bool:
@@ -67,6 +68,8 @@ class Node:
             record["compressed"] = True
             record["keyword"] = self.keyword
             record["scope"] = self.scope
+        if self.log_ref is not None:
+            record["log_ref"] = self.log_ref
         return record
 
     def dump(self) -> str:
@@ -233,6 +236,7 @@ def _assemble_graph(result: file_handler.LoadResult) -> Graph:
                 compressed=record.get("compressed", False),
                 keyword=record.get("keyword", []),
                 scope=record.get("scope", []),
+                log_ref=record.get("log_ref"),
             )
         graph.nodes[node_id] = node
 
@@ -407,6 +411,8 @@ def append_node(
     a: str | None,
     sum_text: str,
     parents: list[str],
+    node_id: str | None = None,
+    log_ref: int | None = None,
 ) -> Node:
     # Validate parents
     missing = [p for p in parents if p not in graph.nodes]
@@ -423,7 +429,12 @@ def append_node(
             )
 
     # Generate ULID + create Node
-    node = Node(id=file_handler.generate_id(), q=q, a=a, sum=sum_text, parents=parents, created_at=_utc_now())
+    node = Node(
+        id=node_id or file_handler.generate_id(),
+        q=q, a=a, sum=sum_text, parents=parents,
+        created_at=_utc_now(),
+        log_ref=log_ref,
+    )
 
     # Mutate memory (delegates to Graph method)
     graph._register_node(node)
